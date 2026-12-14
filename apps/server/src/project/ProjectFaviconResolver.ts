@@ -1,4 +1,5 @@
 import { safeDecodeURIComponent } from "@t3tools/shared/markdownLinks";
+import { isProjectFaviconPath } from "@t3tools/shared/projectFavicon";
 import { routineSpan } from "@t3tools/shared/observability";
 import { characterEntities } from "character-entities";
 import { characterEntitiesLegacy } from "character-entities-legacy";
@@ -72,6 +73,35 @@ const FAVICON_CANDIDATES = [
 
 // Flutter's default favicon ranks below icons a project declares in its source.
 const FALLBACK_FAVICON_CANDIDATES = ["web/favicon.png"] as const;
+
+const appIcon = Schema.Struct({ icon: Schema.optional(Schema.String) });
+const decodeAppIcon = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ ...appIcon.fields, expo: Schema.optional(appIcon) })),
+);
+const catalogImage = Schema.Struct({
+  filename: Schema.optional(Schema.String),
+  size: Schema.optional(Schema.String),
+  scale: Schema.optional(Schema.String),
+  appearances: Schema.optional(Schema.Array(Schema.Unknown)),
+});
+const decodeIconSet = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ images: Schema.Array(catalogImage) })),
+);
+
+function catalogIcons(source: string) {
+  const catalog = decodeIconSet(source);
+  if (Option.isNone(catalog)) return [];
+  return catalog.value.images
+    .flatMap(({ filename, appearances, size, scale }) => {
+      if (!filename || appearances?.length || !/^[^/\\:\0]{1,251}\.png$/i.test(filename)) {
+        return [];
+      }
+      const pixels = (Number.parseFloat(size ?? "") || 0) * (Number.parseFloat(scale ?? "") || 1);
+      return [{ filename, pixels }];
+    })
+    .sort((a, b) => Math.abs(a.pixels - 128) - Math.abs(b.pixels - 128))
+    .slice(0, 8);
+}
 
 const ICON_SOURCE_FILES = [
   "index.html",
@@ -492,7 +522,7 @@ const make = Effect.gen(function* () {
     return null;
   });
 
-  const findIconFromSource = Effect.fn("ProjectFaviconResolver.findIconFromSource")(function* (
+  const readIconSource = Effect.fn("ProjectFaviconResolver.readIconSource")(function* (
     projectCwd: string,
     sourceFile: string,
   ): Effect.fn.Return<string | null, ProjectFaviconResolutionError> {
@@ -547,9 +577,74 @@ const make = Effect.gen(function* () {
     if (Option.isNone(source) || Option.isNone(source.value)) {
       return null;
     }
-    const hrefs = Array.from(
-      extractIconHrefs(new TextDecoder().decode(source.value.value), sourceFile.endsWith(".html")),
-    );
+    return new TextDecoder().decode(source.value.value);
+  });
+
+  const listEntries = Effect.fn("ProjectFaviconResolver.listEntries")(function* (dir: string) {
+    return yield* fileSystem
+      .readDirectory(dir)
+      .pipe(Effect.catchTags({ PlatformError: () => Effect.succeed<string[]>([]) }));
+  });
+
+  const findAppIcon = Effect.fn("ProjectFaviconResolver.findAppIcon")(function* (
+    root: string,
+    entries: ReadonlyArray<string>,
+  ) {
+    const candidates: string[] = [];
+    if (entries.includes("app.json")) {
+      const config = decodeAppIcon(yield* readIconSource(root, "app.json"));
+      if (Option.isSome(config)) {
+        const icon = config.value.expo?.icon ?? config.value.icon;
+        if (icon && icon.length <= 255 && !icon.includes("\0") && isProjectFaviconPath(icon)) {
+          candidates.push(icon);
+        }
+      }
+    }
+    if (entries.includes("assets")) candidates.push("assets/icon.png", "assets/images/icon.png");
+
+    for (const folder of ["android", "app"]) {
+      if (!entries.includes(folder)) continue;
+      const res = folder === "android" ? "android/app/src/main/res" : "app/src/main/res";
+      const folders = yield* listEntries(path.join(root, res));
+      for (const density of ["xxxhdpi", "xxhdpi", "xhdpi", "hdpi", "mdpi"]) {
+        const mipmap = "mipmap-" + density;
+        if (folders.includes(mipmap)) {
+          candidates.push(`${res}/${mipmap}/ic_launcher.png`, `${res}/${mipmap}/ic_launcher.webp`);
+        }
+      }
+    }
+    const found = yield* findExistingFile(root, candidates, "workspace");
+    if (found) return found;
+
+    for (const platform of ["", ...entries.filter((name) => /^(ios|macos)$/i.test(name)).sort()]) {
+      const files = platform ? yield* listEntries(path.join(root, platform)) : entries;
+      const names = new Set(files);
+      const targets = files
+        .filter((name) => name === "Runner" || names.has(name + ".xcodeproj"))
+        .sort()
+        .slice(0, 3);
+      for (const target of ["", ...targets]) {
+        for (const catalog of ["Assets.xcassets", "Images.xcassets"]) {
+          if (!target && !files.includes(catalog)) continue;
+          const set = path.join(platform, target, catalog, "AppIcon.appiconset");
+          const source = yield* readIconSource(root, path.join(set, "Contents.json"));
+          if (!source) continue;
+          const icons = catalogIcons(source).map(({ filename }) => path.join(set, filename));
+          const icon = yield* findExistingFile(root, icons, "workspace");
+          if (icon) return icon;
+        }
+      }
+    }
+    return null;
+  });
+
+  const findIconFromSource = Effect.fn("ProjectFaviconResolver.findIconFromSource")(function* (
+    projectCwd: string,
+    sourceFile: string,
+  ): Effect.fn.Return<string | null, ProjectFaviconResolutionError> {
+    const source = yield* readIconSource(projectCwd, sourceFile);
+    if (!source) return null;
+    const hrefs = Array.from(extractIconHrefs(source, sourceFile.endsWith(".html")));
     const candidates = hrefs.flatMap((href) => resolveIconHref(href, sourceFile));
     return yield* findExistingFile(projectCwd, candidates, "workspace");
   });
@@ -618,7 +713,24 @@ const make = Effect.gen(function* () {
       return sourceDeclared;
     }
 
-    return yield* findExistingFile(projectCwd, FALLBACK_FAVICON_CANDIDATES, "workspace");
+    const fallback = yield* findExistingFile(projectCwd, FALLBACK_FAVICON_CANDIDATES, "workspace");
+    if (fallback) return fallback;
+
+    const entries = yield* listEntries(projectCwd);
+    const icon = yield* findAppIcon(projectCwd, entries);
+    if (icon || !entries.includes("apps")) return icon;
+
+    // Limit monorepo discovery to one level and a stable amount of work on a cache miss.
+    const apps = yield* listEntries(path.join(projectCwd, "apps"));
+    for (const name of apps
+      .filter((name) => !name.startsWith(".") && name !== "node_modules")
+      .sort()
+      .slice(0, 12)) {
+      const root = path.join(projectCwd, "apps", name);
+      const found = yield* findAppIcon(root, yield* listEntries(root));
+      if (found) return found;
+    }
+    return null;
   });
 
   const faviconCache = yield* Cache.makeWith<string, string | null, ProjectFaviconResolutionError>(
