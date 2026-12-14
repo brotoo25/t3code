@@ -102,6 +102,30 @@ it.layer(layerTest)("ProjectFaviconResolverLive", (it) => {
       }),
     );
 
+    it.effect("keeps mobile icon references inside the project", () =>
+      Effect.gen(function* () {
+        const resolver = yield* ProjectFaviconResolver.ProjectFaviconResolver;
+        const root = yield* makeTempDir;
+        const cwd = (yield* Path.Path).join(root, "app");
+        yield* writeTextFile(root, "outside.png", "external");
+        yield* writeTextFile(cwd, "app.json", '{"expo":{"icon":"../outside.png"}}');
+        yield* writeTextFile(
+          cwd,
+          "Assets.xcassets/AppIcon.appiconset/Contents.json",
+          '{"images":[{"filename":"../../../outside.png"}]}',
+        );
+        expect(yield* resolver.resolvePath(cwd)).toBeNull();
+
+        const set = "apps/client/iOS/Assets.xcassets/AppIcon.appiconset";
+        yield* writeTextFile(cwd, `${set}/Contents.json`, '{"images":[{"filename":"Client.png"}]}');
+        yield* writeTextFile(cwd, `${set}/Client.png`, "image");
+        yield* resolver.invalidate(cwd);
+        expect(yield* resolver.resolvePath(cwd)).toBe(
+          (yield* Path.Path).join(cwd, set, "Client.png"),
+        );
+      }),
+    );
+
     it.effect("finds the favicon of a Vite app in a web/ folder", () =>
       Effect.gen(function* () {
         const resolver = yield* ProjectFaviconResolver.ProjectFaviconResolver;
